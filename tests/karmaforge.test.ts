@@ -29,6 +29,7 @@ import {
   getMaxAttempts,
   getPuzzleForDate,
   getTomorrowUtcDateKey,
+  getUtcDateKey,
   gradeAttempt,
   normalizeSubredditName,
   shouldShowMicroGuide,
@@ -38,8 +39,12 @@ import {
   validateIronForgeConstraints,
   verifyPuzzleIntegrity,
 } from '../src/shared/index.js';
+import { executeShareWithFallback } from '../src/client/api.js';
 import { createKarmaForgeApp } from '../src/server/app.js';
+import { resolveDevvitActor } from '../src/server/devvitActor.js';
 import {
+  MAX_COMMUNITY_PUZZLES_PER_DAY,
+  MIN_COMMUNITY_PROMOTION_VOTES,
   buildArchiveList,
   buildCommunityPlayState,
   buildGameState,
@@ -54,7 +59,9 @@ import {
   listCommunityPuzzles,
   readDailyLeaderboard,
   readTopForgers,
+  resolveOfficialPuzzleForDate,
   toggleCommunityVote,
+  triggerDailyPost,
 } from '../src/server/service.js';
 import { FileBackedKvStore } from '../src/server/storage.js';
 import type { RequestActor, RuntimeBridge } from '../src/server/storage.js';
@@ -1524,5 +1531,476 @@ describe('KarmaForge V5 · Playable UGC Playground, Dual Ranks & Creator Reputat
     expect(persistedLegend).toBeDefined();
     expect(persistedLegend?.totalClears).toBe(1);
     expect(persistedLegend?.creatorKarma).toBeGreaterThanOrEqual(CREATOR_CLEAR_KARMA_BONUS);
+  });
+});
+
+describe('KarmaForge V7 · Security, Devvit Scope, UGC Promotion & Concurrency Hardening', () => {
+  it('authorizes Scope.SUBMIT_COMMENT in devvit.json via @devvit/reddit assertUserScope and falls back to clipboard on share HTTP error', async () => {
+    const rawJson = fs.readFileSync(path.join(projectRoot, 'devvit.json'), 'utf8');
+    const schemaPath = path.resolve(
+      projectRoot,
+      'node_modules/@devvit/shared-types/schemas/config-file.v1.js',
+    );
+    const { parseAppConfig } = (await import(schemaPath)) as {
+      parseAppConfig: (str: string, allowUninitialized: boolean) => {
+        permissions: {
+          reddit: { enable: boolean; scope: string; asUser: number[] };
+        };
+      };
+    };
+    const { Scope } = (await import(
+      path.resolve(
+        projectRoot,
+        'node_modules/@devvit/protos/json/reddit/devvit/app_permission/v1/app_permission.js',
+      )
+    )) as { Scope: { SUBMIT_COMMENT: number } };
+    const { assertUserScope } = (await import(
+      path.resolve(projectRoot, 'node_modules/@devvit/reddit/common.js')
+    )) as { assertUserScope: (scope: number) => void };
+    const { ConfigImpl } = (await import(
+      path.resolve(projectRoot, 'node_modules/@devvit/shared-types/ConfigImpl.js')
+    )) as {
+      ConfigImpl: new (
+        factory: unknown,
+        actorSpec: { name: string; owner: string; version: string },
+        assets: Record<string, string>,
+        webViewAssets: Record<string, string>,
+      ) => {
+        addPermissions: (perm: { requestedFetchDomains: string[]; asUserScopes: number[] }) => void;
+      };
+    };
+
+    const parsed = parseAppConfig(rawJson, false);
+    expect(parsed.permissions.reddit.asUser).toContain(Scope.SUBMIT_COMMENT);
+
+    const devvitGlobal = globalThis as unknown as {
+      devvit?: { config?: unknown };
+    };
+    const prevConfig = devvitGlobal.devvit?.config;
+    try {
+      // Negative check: empty asUserScopes throws
+      const emptyCfg = new ConfigImpl({}, { name: 'karmaforge-daily', owner: 'elidot', version: '1.0.0' }, {}, {});
+      emptyCfg.addPermissions({ requestedFetchDomains: [], asUserScopes: [] });
+      devvitGlobal.devvit = { ...(devvitGlobal.devvit ?? {}), config: emptyCfg };
+      expect(() => assertUserScope(Scope.SUBMIT_COMMENT)).toThrow(/SUBMIT_COMMENT/);
+
+      // Positive check: devvit.json permissions.reddit.asUser passes assertUserScope(Scope.SUBMIT_COMMENT)
+      const validCfg = new ConfigImpl({}, { name: 'karmaforge-daily', owner: 'elidot', version: '1.0.0' }, {}, {});
+      validCfg.addPermissions({
+        requestedFetchDomains: [],
+        asUserScopes: parsed.permissions.reddit.asUser,
+      });
+      devvitGlobal.devvit = { ...(devvitGlobal.devvit ?? {}), config: validCfg };
+      expect(() => assertUserScope(Scope.SUBMIT_COMMENT)).not.toThrow();
+    } finally {
+      if (devvitGlobal.devvit) {
+        devvitGlobal.devvit.config = prevConfig;
+      }
+    }
+
+    // Verify client share fallback copies markdown to clipboard on HTTP 400 error
+    let copiedText = '';
+    const outcome = await executeShareWithFallback({
+      postShare: async () => {
+        throw new Error('Request failed (400)');
+      },
+      fallbackMarkdown: '🟩🟩🟩🟩 **KarmaForge #335**',
+      copyText: async (txt) => {
+        copiedText = txt;
+        return true;
+      },
+    });
+    expect(outcome.ok).toBe(false);
+    expect(outcome.copiedFallback).toBe(true);
+    expect(copiedText).toBe('🟩🟩🟩🟩 **KarmaForge #335**');
+    expect(outcome.notice).toContain('Copied your spoiler-free grid to clipboard');
+  });
+
+  it('promotes the #1 Community Forge puzzle into next-day official Daily Edition across state, guess, archive, and idempotent cron with postData.dateKey', async () => {
+    const store = new FileBackedKvStore(null);
+    const day1 = new Date('2026-11-29T15:00:00.000Z');
+    const day2 = new Date('2026-11-30T01:00:00.000Z');
+    const day3 = new Date('2026-12-01T01:00:00.000Z');
+
+    const creator: RequestActor = {
+      userId: 't2_prom_creator',
+      username: 'u/PromotedCreator',
+      subredditName: 'r/KarmaForgeDaily',
+      postId: 't3_day1',
+    };
+    const voter: RequestActor = {
+      userId: 't2_prom_voter',
+      username: 'u/Endorser',
+      subredditName: 'r/KarmaForgeDaily',
+      postId: 't3_day1',
+    };
+
+    // Day 1 (2026-11-29): create two puzzles targeting 2026-11-30; upvote #2 twice -> #2 leads with 2 votes (>= MIN_COMMUNITY_PROMOTION_VOTES)
+    const p1 = await createCommunityPuzzle(store, creator, QUICK_FORGE_PRESETS[0]!, day1);
+    const p2 = await createCommunityPuzzle(store, creator, QUICK_FORGE_PRESETS[1]!, day1);
+    expect(MIN_COMMUNITY_PROMOTION_VOTES).toBe(2);
+    await toggleCommunityVote(store, voter, { puzzleId: p2.submission.id }, day1);
+
+    // Day 2 (2026-11-30): official daily resolution promotes p2!
+    const day2State = await buildGameState(store, makeTestBridge(voter), voter, '2026-11-30', day2);
+    expect(day2State.puzzle.id).toBe(p2.submission.id);
+    expect(day2State.puzzle.title).toBe(p2.submission.title);
+    expect(day2State.puzzle.promotedBy).toBe('u/PromotedCreator');
+    expect(day2State.puzzle.id).not.toBe(p1.submission.id);
+
+    // Solving on Day 2 grades against the promoted UGC puzzle & updates Archive cleanly
+    const promotedPuzzle = communitySubmissionToPuzzleDefinition(p2.submission);
+    const wonDay2 = await handleGuessSubmission(
+      store,
+      makeTestBridge(voter),
+      voter,
+      { dateKey: '2026-11-30', cardIds: [...promotedPuzzle.solutionIds], hardMode: true },
+      day2,
+    );
+    expect(wonDay2.progress.status).toBe('won');
+    expect(wonDay2.puzzle.promotedBy).toBe('u/PromotedCreator');
+
+    const archive = await buildArchiveList(store, voter, day2);
+    expect(archive.editions[0]?.dateKey).toBe('2026-11-30');
+    expect(archive.editions[0]?.puzzleId).toBe(p2.submission.id);
+    expect(archive.editions[0]?.status).toBe('won');
+    expect(archive.editions[0]?.promotedBy).toBe('u/PromotedCreator');
+
+    // Day 3 (2026-12-01, no UGC submitted for 2026-12-01): falls back to deterministic 60-puzzle catalog
+    const day3Resolved = await resolveOfficialPuzzleForDate(store, '2026-12-01', {
+      lock: true,
+      todayUtc: '2026-12-01',
+    });
+    expect(day3Resolved.source).toBe('curated');
+    expect(day3Resolved.puzzle.id).toBe(getPuzzleForDate('2026-12-01').puzzle.id);
+    expect(day3Resolved.promotedBy).toBeNull();
+
+    // Cron post creation writes postData.dateKey & enforces daily idempotency lock
+    const createdPosts: Array<{ subredditName: string; title: string; dateKey: string; puzzleId: string }> = [];
+    const cronBridge: RuntimeBridge = {
+      ...makeTestBridge(creator),
+      async createDailyPost(params) {
+        createdPosts.push(params);
+        return {
+          postId: `t3_cron_${createdPosts.length}`,
+          url: `https://reddit.com/r/KarmaForgeDaily/comments/cron_${createdPosts.length}`,
+        };
+      },
+    };
+    const cron1 = await triggerDailyPost(store, cronBridge, creator, { allowDuplicate: false }, day2);
+    const cron2 = await triggerDailyPost(store, cronBridge, creator, { allowDuplicate: false }, day2);
+    expect(cron1.skipped).toBeUndefined();
+    expect(cron1.puzzleId).toBe(p2.submission.id);
+    expect(cron1.promotedBy).toBe('u/PromotedCreator');
+    expect(cron2.skipped).toBe(true);
+    expect(createdPosts).toHaveLength(1);
+    expect(createdPosts[0]).toMatchObject({
+      dateKey: '2026-11-30',
+      puzzleId: p2.submission.id,
+    });
+
+    // Historical postData.dateKey (2026-11-30) loads that past post's exact edition on /api/state
+    const postBoundActor: RequestActor = {
+      ...voter,
+      postDateKey: '2026-11-30',
+    };
+    const app = createKarmaForgeApp({ store, bridge: makeTestBridge(postBoundActor) });
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve, reject) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+      s.once('error', reject);
+    });
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') {
+      server.close();
+      throw new Error('Failed to bind ephemeral port');
+    }
+    try {
+      const res = await fetch(`http://127.0.0.1:${addr.port}/api/state`);
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as { activeDateKey: string; puzzle: { id: string } };
+      expect(json.activeDateKey).toBe('2026-11-30');
+      expect(json.puzzle.id).toBe(p2.submission.id);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('ignores client elapsedSeconds spoofing, blocks self-solve +50 Creator Karma, enforces daily UGC quota, and retains cross-UTC vote Karma', async () => {
+    const store = new FileBackedKvStore(null);
+    const tStart = new Date('2026-12-01T10:00:00.000Z');
+    const tSolve = new Date('2026-12-01T10:00:48.000Z');
+
+    const cheater: RequestActor = {
+      userId: 't2_speed_cheater',
+      username: 'u/TimeSpoofer',
+      subredditName: 'r/KarmaForgeDaily',
+      postId: 't3_cheat',
+    };
+    const bridge = makeTestBridge(cheater);
+
+    // 1. Server starts timer at tStart; client sends elapsedSeconds=1 after 48s -> server enforces 48s!
+    await buildGameState(store, bridge, cheater, '2026-12-01', tStart);
+    const { puzzle } = getPuzzleForDate('2026-12-01');
+    const spoofed = await handleGuessSubmission(
+      store,
+      bridge,
+      cheater,
+      {
+        dateKey: '2026-12-01',
+        cardIds: [...puzzle.solutionIds],
+        elapsedSeconds: 1,
+        hardMode: true,
+      },
+      tSolve,
+    );
+    expect(spoofed.progress.elapsedSeconds).toBe(48);
+    expect(spoofed.leaderboard[0]?.elapsedSeconds).toBe(48);
+    expect(spoofed.progress.score).toBeLessThan(2500);
+
+    // 2. Author solving their own Community Forge puzzle earns ZERO +50 Creator Karma & 0 clears
+    const farmer: RequestActor = {
+      userId: 't2_self_farmer',
+      username: 'u/SelfFarmer',
+      subredditName: 'r/KarmaForgeDaily',
+      postId: 't3_farm',
+    };
+    const created = await createCommunityPuzzle(store, farmer, QUICK_FORGE_PRESETS[0]!, tStart);
+    const ugcPuzzle = communitySubmissionToPuzzleDefinition(created.submission);
+    await buildCommunityPlayState(store, makeTestBridge(farmer), farmer, created.submission.id, tStart);
+    const selfWon = await handleCommunityGuess(
+      store,
+      makeTestBridge(farmer),
+      farmer,
+      created.submission.id,
+      { cardIds: [...ugcPuzzle.solutionIds], elapsedSeconds: 1 },
+      tSolve,
+    );
+    expect(selfWon.progress.elapsedSeconds).toBe(48);
+    expect(selfWon.communityMeta?.creatorKarmaAwarded).toBe(0);
+    expect(selfWon.communityMeta?.clears).toBe(0);
+    expect(selfWon.communityMeta?.plays).toBe(0);
+
+    // Another user upvoting gives +10 vote karma, and after UTC midnight readTopForgers preserves all votes!
+    await toggleCommunityVote(store, cheater, { puzzleId: created.submission.id }, tStart);
+    const afterMidnight = new Date('2026-12-03T02:00:00.000Z');
+    const forgersAfterMidnight = await readTopForgers(store, farmer, afterMidnight);
+    const farmerRow = forgersAfterMidnight.find((f) => f.username === 'u/SelfFarmer');
+    expect(farmerRow).toBeDefined();
+    expect(farmerRow?.totalClears).toBe(0);
+    expect(farmerRow?.totalVotes).toBe(2);
+    expect(farmerRow?.creatorKarma).toBe(2 * CREATOR_VOTE_KARMA_WEIGHT);
+
+    // 3. Daily UGC creation quota rejects 4th submission on the same UTC day
+    await createCommunityPuzzle(store, farmer, QUICK_FORGE_PRESETS[1]!, tStart);
+    await createCommunityPuzzle(store, farmer, QUICK_FORGE_PRESETS[0]!, tStart);
+    await expect(
+      createCommunityPuzzle(store, farmer, QUICK_FORGE_PRESETS[1]!, tStart),
+    ).rejects.toThrow(new RegExp(`up to ${MAX_COMMUNITY_PUZZLES_PER_DAY}`));
+  });
+
+  it('prevents concurrent double-counting on Daily /api/guess, UGC play, voting, and comment sharing', async () => {
+    const store = new FileBackedKvStore(null);
+    const now = new Date('2026-12-01T12:00:00.000Z');
+    const actor: RequestActor = {
+      userId: 't2_race_user',
+      username: 'u/RaceTester',
+      subredditName: 'r/KarmaForgeDaily',
+      postId: 't3_race',
+    };
+    const creator: RequestActor = {
+      userId: 't2_race_creator',
+      username: 'u/RaceCreator',
+      subredditName: 'r/KarmaForgeDaily',
+      postId: 't3_race',
+    };
+    let submitCommentCalls = 0;
+    const bridge: RuntimeBridge = {
+      ...makeTestBridge(actor),
+      async submitSpoilerFreeComment() {
+        submitCommentCalls += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return { postedTo: 'local', commentId: `t1_race_${submitCommentCalls}`, message: 'Posted!' };
+      },
+    };
+
+    const { puzzle } = getPuzzleForDate('2026-12-01');
+    const [r1, r2] = await Promise.all([
+      handleGuessSubmission(
+        store,
+        bridge,
+        actor,
+        { dateKey: '2026-12-01', cardIds: [...puzzle.solutionIds], hardMode: true },
+        now,
+      ),
+      handleGuessSubmission(
+        store,
+        bridge,
+        actor,
+        { dateKey: '2026-12-01', cardIds: [...puzzle.solutionIds], hardMode: true },
+        now,
+      ),
+    ]);
+    expect(r1.stats.totalPlayers).toBe(1);
+    expect(r1.stats.totalSolves).toBe(1);
+    expect(r2.stats.totalPlayers).toBe(1);
+    expect(r2.stats.totalSolves).toBe(1);
+    expect(r2.stats.ironForgeSolves).toBe(1);
+    expect(r2.leaderboard).toHaveLength(1);
+
+    // Concurrent share comment posts strictly once
+    await Promise.all([
+      handleShareComment(store, bridge, actor, { dateKey: '2026-12-01' }, now),
+      handleShareComment(store, bridge, actor, { dateKey: '2026-12-01' }, now),
+    ]);
+    expect(submitCommentCalls).toBe(1);
+
+    // Concurrent UGC guess win counts plays=1, clears=1, +50 Creator Karma once
+    const created = await createCommunityPuzzle(store, creator, QUICK_FORGE_PRESETS[0]!, now);
+    const ugcPuzzle = communitySubmissionToPuzzleDefinition(created.submission);
+    const [u1, u2] = await Promise.all([
+      handleCommunityGuess(store, bridge, actor, created.submission.id, { cardIds: [...ugcPuzzle.solutionIds] }, now),
+      handleCommunityGuess(store, bridge, actor, created.submission.id, { cardIds: [...ugcPuzzle.solutionIds] }, now),
+    ]);
+    expect(u1.communityMeta?.plays).toBe(1);
+    expect(u2.communityMeta?.plays).toBe(1);
+    expect(u2.communityMeta?.clears).toBe(1);
+
+    const forgers = await readTopForgers(store, actor, now);
+    const row = forgers.find((f) => f.username === 'u/RaceCreator');
+    expect(row?.creatorKarma).toBe(CREATOR_VOTE_KARMA_WEIGHT + CREATOR_CLEAR_KARMA_BONUS);
+  });
+
+  it('isolates logged-out guests via context.loid, blocks Iron Forge final-attempt hints, strips Markdown external links, and handles non-string JSON cleanly', async () => {
+    // 1. Logged-out guest isolation (never shares 't2_anonymous')
+    const guestA = resolveDevvitActor({ loid: 'loid_alpha_111', subredditName: 'karmaforge_daily_dev' });
+    const guestB = resolveDevvitActor({ loid: 'loid_beta_222', subredditName: 'karmaforge_daily_dev' });
+    const guestNoLoid1 = resolveDevvitActor({ subredditName: 'karmaforge_daily_dev' });
+    const guestNoLoid2 = resolveDevvitActor({ subredditName: 'karmaforge_daily_dev' });
+    expect(guestA.userId).toBe('loid_loid_alpha_111');
+    expect(guestB.userId).toBe('loid_loid_beta_222');
+    expect(guestA.userId).not.toBe(guestB.userId);
+    expect(guestNoLoid1.userId).not.toBe('t2_anonymous');
+    expect(guestNoLoid1.userId).not.toBe(guestNoLoid2.userId);
+
+    // 2. Iron Forge disables clues on the final attempt (2/3 used -> 3rd attempt)
+    const store = new FileBackedKvStore(null);
+    const actor: RequestActor = {
+      userId: guestA.userId,
+      username: guestA.username,
+      subredditName: guestA.subredditName,
+      postId: 't3_iron_hint',
+    };
+    const app = createKarmaForgeApp({ store, bridge: makeTestBridge(actor) });
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve, reject) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+      s.once('error', reject);
+    });
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') {
+      server.close();
+      throw new Error('Failed to bind ephemeral port');
+    }
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const todayUtc = getUtcDateKey();
+      const { puzzle } = getPuzzleForDate(todayUtc);
+      const [a0, a1, a2, a3] = puzzle.solutionIds;
+
+      // Two valid non-solving Iron Forge attempts -> 2/3 used
+      await handleGuessSubmission(
+        store,
+        makeTestBridge(actor),
+        actor,
+        { dateKey: todayUtc, cardIds: [a1, a2, a3, a0], hardMode: true },
+        new Date(),
+      );
+      await handleGuessSubmission(
+        store,
+        makeTestBridge(actor),
+        actor,
+        { dateKey: todayUtc, cardIds: [a2, a3, a0, a1], hardMode: true },
+        new Date(),
+      );
+
+      // Entering 3rd (final) Iron Forge attempt: POST /api/hint strictly rejects with HTTP 400
+      const hintFinalRes = await fetch(`${baseUrl}/api/hint`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dateKey: todayUtc }),
+      });
+      expect(hintFinalRes.status).toBe(400);
+      const hintErrJson = (await hintFinalRes.json()) as { error: string };
+      expect(hintErrJson.error).toContain('final attempt');
+
+      // Same strict block on Community UGC Iron Forge final try
+      const seed = buildSeedCommunityNominees(getTomorrowUtcDateKey(todayUtc))[0]!;
+      const ugcPuzzle = communitySubmissionToPuzzleDefinition(seed);
+      const [u0, u1, u2, u3] = ugcPuzzle.solutionIds;
+      await handleCommunityGuess(store, makeTestBridge(actor), actor, seed.id, {
+        cardIds: [u1, u2, u3, u0],
+        hardMode: true,
+      });
+      await handleCommunityGuess(store, makeTestBridge(actor), actor, seed.id, {
+        cardIds: [u2, u3, u0, u1],
+        hardMode: true,
+      });
+      const ugcHintRes = await fetch(`${baseUrl}/api/community/play/${seed.id}/hint`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      expect(ugcHintRes.status).toBe(400);
+
+      // 3. Reject Markdown external links in UGC creation & sanitize share markdown
+      const linkInjectionRes = await fetch(`${baseUrl}/api/community/puzzles`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...QUICK_FORGE_PRESETS[0],
+          title: 'Legit Thread [click me](https://phish.example.com)',
+        }),
+      });
+      expect(linkInjectionRes.status).toBe(400);
+      const linkJson = (await linkInjectionRes.json()) as { error: string };
+      expect(linkJson.error).toContain('External links');
+
+      const sanitizedShare = generateSpoilerFreeShareMarkdown({
+        puzzle: {
+          issueNumber: 335,
+          category: 'Science',
+          title: 'Thread [Injected](https://evil.example) Test',
+        },
+        status: 'won',
+        attempts: [],
+        elapsedSeconds: 20,
+        hintsUsed: 0,
+        streak: { currentStreak: 1, flair: FLAIR_TIERS[0]! },
+        communityAuthor: 'u/Test[bad](https://evil.example)',
+      });
+      expect(sanitizedShare).not.toContain('https://');
+      expect(sanitizedShare).not.toContain('](');
+
+      // 4. Non-string JSON inputs return friendly HTTP 400 errors (never raw TypeError)
+      const nonStrDateRes = await fetch(`${baseUrl}/api/guess`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dateKey: 12345, cardIds: [a0, a1, a2, a3] }),
+      });
+      expect(nonStrDateRes.status).toBe(400);
+      const nonStrDateJson = (await nonStrDateRes.json()) as { error: string };
+      expect(nonStrDateJson.error).not.toContain('is not a function');
+
+      const nonStrTitleRes = await fetch(`${baseUrl}/api/community/puzzles`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 12345, links: [999] }),
+      });
+      expect(nonStrTitleRes.status).toBe(400);
+      const nonStrTitleJson = (await nonStrTitleRes.json()) as { error: string };
+      expect(nonStrTitleJson.error).not.toContain('is not a function');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

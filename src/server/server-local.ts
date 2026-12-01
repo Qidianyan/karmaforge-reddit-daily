@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Request } from 'express';
+import { isValidDateKey } from '../shared/index.js';
 import { createKarmaForgeApp } from './app.js';
 import { FileBackedKvStore } from './storage.js';
 import type { RequestActor, RuntimeBridge } from './storage.js';
@@ -24,12 +25,15 @@ const localBridge: RuntimeBridge = {
   runtimeMode: 'local',
   async getRequestActor(req: Request): Promise<RequestActor> {
     const headerUser = req.header('x-karmaforge-user');
+    const headerPostDate = req.header('x-karmaforge-post-date')?.trim();
     const handle = sanitizeHandle(headerUser ?? process.env.KARMAFORGE_USER ?? 'Mindless-Past7833');
     return {
       userId: `local_${handle.toLowerCase()}`,
       username: `u/${handle}`,
       subredditName: 'r/KarmaForgeDaily',
       postId: 't3_local_daily',
+      postDateKey: headerPostDate && isValidDateKey(headerPostDate) ? headerPostDate : null,
+      isAuthenticated: true,
     };
   },
   async submitSpoilerFreeComment({ username }) {

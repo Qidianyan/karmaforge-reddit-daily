@@ -10,7 +10,7 @@ import type {
   LeaderboardEntry,
   ShareCommentResponse,
   SharedCommentItem,
-} from '../shared/index.js';
+} from '../shared/client.js';
 
 async function parseJsonOrThrow<T>(res: Response): Promise<T> {
   const payload = await res.json().catch(() => ({}));
@@ -22,6 +22,43 @@ async function parseJsonOrThrow<T>(res: Response): Promise<T> {
     throw new Error(message);
   }
   return payload as T;
+}
+
+export async function executeShareWithFallback(params: {
+  postShare: () => Promise<ShareCommentResponse>;
+  fallbackMarkdown: string | null;
+  copyText: (text: string) => Promise<boolean>;
+}): Promise<{
+  ok: boolean;
+  response: ShareCommentResponse | null;
+  notice: string;
+  copiedFallback: boolean;
+}> {
+  try {
+    const response = await params.postShare();
+    if (response.markdown) {
+      await params.copyText(response.markdown);
+    }
+    return {
+      ok: true,
+      response,
+      notice: response.message,
+      copiedFallback: false,
+    };
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : 'Unable to post comment right now.';
+    const copiedFallback = params.fallbackMarkdown
+      ? await params.copyText(params.fallbackMarkdown)
+      : false;
+    return {
+      ok: false,
+      response: null,
+      copiedFallback,
+      notice: copiedFallback
+        ? `${reason} Copied your spoiler-free grid to clipboard — paste it into the Reddit thread!`
+        : `${reason} Copy your spoiler-free grid above to share in any Reddit thread.`,
+    };
+  }
 }
 
 export async function fetchGameState(dateKey?: string): Promise<GameStateResponse> {
@@ -44,11 +81,11 @@ export async function postGuess(params: {
   return parseJsonOrThrow<GameStateResponse>(res);
 }
 
-export async function postHint(dateKey: string): Promise<GameStateResponse> {
+export async function postHint(dateKey: string, hardMode?: boolean): Promise<GameStateResponse> {
   const res = await fetch('/api/hint', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ dateKey }),
+    body: JSON.stringify({ dateKey, hardMode }),
   });
   return parseJsonOrThrow<GameStateResponse>(res);
 }
@@ -111,11 +148,14 @@ export async function postCommunityGuess(params: {
   return parseJsonOrThrow<GameStateResponse>(res);
 }
 
-export async function postCommunityHint(puzzleId: string): Promise<GameStateResponse> {
+export async function postCommunityHint(
+  puzzleId: string,
+  hardMode?: boolean,
+): Promise<GameStateResponse> {
   const res = await fetch(`/api/community/play/${encodeURIComponent(puzzleId)}/hint`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({}),
+    body: JSON.stringify({ hardMode }),
   });
   return parseJsonOrThrow<GameStateResponse>(res);
 }

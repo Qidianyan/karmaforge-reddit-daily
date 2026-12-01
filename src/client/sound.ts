@@ -1,4 +1,4 @@
-import type { SlotVerdict } from '../shared/index.js';
+import type { SlotVerdict } from '../shared/client.js';
 
 let audioCtx: AudioContext | null = null;
 

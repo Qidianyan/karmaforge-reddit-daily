@@ -9,10 +9,11 @@ import {
   getIssueNumberForDate,
   getMaxAttempts,
   getSecondsUntilNextUtcDay,
+  getUtcDateKey,
   padIssueNumber,
   shouldShowMicroGuide,
   validateIronForgeConstraints,
-} from '../shared/index.js';
+} from '../shared/client.js';
 import type {
   ArchiveEditionSummary,
   CommunityForgeDraftInput,
@@ -23,8 +24,9 @@ import type {
   LeaderboardEntry,
   SharedCommentItem,
   SlotVerdict,
-} from '../shared/index.js';
+} from '../shared/client.js';
 import {
+  executeShareWithFallback,
   fetchArchive,
   fetchCommunityPlayState,
   fetchCommunityPuzzles,
@@ -147,6 +149,7 @@ export function App() {
   const timerStartRef = useRef<number>(Date.now());
   const communitySeqRef = useRef<number>(0);
   const ranksSeqRef = useRef<number>(0);
+  const rolloverDateRef = useRef<string | null>(null);
 
   const syncFromState = useCallback((next: GameStateResponse, isFreshSubmission = false) => {
     setState(next);
@@ -186,8 +189,15 @@ export function App() {
       setSlots([null, null, null, null]);
       setDirtySlots([false, false, false, false]);
       setActiveSlot(0);
-      timerStartRef.current = Date.now();
-      setElapsedSeconds(0);
+      const startedMs = Date.parse(next.progress.startedAt);
+      const safeStart =
+        Number.isFinite(startedMs) && startedMs <= Date.now() ? startedMs : Date.now();
+      timerStartRef.current = safeStart;
+      setElapsedSeconds(
+        next.progress.status === 'playing'
+          ? Math.max(0, Math.floor((Date.now() - safeStart) / 1000))
+          : 0,
+      );
     }
 
     if (isFreshSubmission && latest) {
@@ -261,17 +271,30 @@ export function App() {
     void loadCommunityQueue();
   }, [loadDate, loadCommunityQueue]);
 
-  // Live 1-second timer for active game + UTC midnight countdown.
+  // Live 1-second timer for active game + UTC midnight countdown + automatic UTC rollover.
   useEffect(() => {
     const interval = window.setInterval(() => {
       setCountdownSeconds(getSecondsUntilNextUtcDay());
+      const currentUtc = getUtcDateKey();
+      if (
+        state &&
+        state.isToday &&
+        !state.communityMeta &&
+        currentUtc !== state.todayUtc &&
+        rolloverDateRef.current !== currentUtc
+      ) {
+        rolloverDateRef.current = currentUtc;
+        void loadDate(currentUtc);
+        void loadCommunityQueue();
+        return;
+      }
       if (state && state.progress.status === 'playing') {
         const secs = Math.max(1, Math.floor((Date.now() - timerStartRef.current) / 1000));
         setElapsedSeconds(secs);
       }
     }, 1000);
     return () => window.clearInterval(interval);
-  }, [state]);
+  }, [loadCommunityQueue, loadDate, state]);
 
   const known = useMemo(() => {
     return extractKnownCardStatuses(state?.progress.attempts ?? []);
@@ -293,6 +316,9 @@ export function App() {
     ? Boolean(state?.progress.hardMode)
     : ironForgePref;
   const activeMaxAttempts = getMaxAttempts(effectiveHardMode);
+  const isIronFinalAttempt = Boolean(
+    isPlaying && effectiveHardMode && (state?.progress.attempts.length ?? 0) >= activeMaxAttempts - 1,
+  );
 
   const dismissMicroGuide = useCallback(() => {
     setGuideDismissed((prev) => {
@@ -615,18 +641,22 @@ export function App() {
 
   const handleRevealHint = useCallback(async () => {
     if (!state || !isPlaying) return;
+    if (isIronFinalAttempt) {
+      setErrorMsg('Iron Forge rule: Top Comment Clues are disabled on your final attempt.');
+      return;
+    }
     if (state.revealedHints.length >= state.puzzle.totalHints) return;
     setErrorMsg(null);
     try {
       const updated = state.communityMeta
-        ? await postCommunityHint(state.communityMeta.puzzleId)
-        : await postHint(state.activeDateKey);
+        ? await postCommunityHint(state.communityMeta.puzzleId, effectiveHardMode)
+        : await postHint(state.activeDateKey, effectiveHardMode);
       setState(updated);
       playKeyClick(soundEnabled);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not unlock hint.');
     }
-  }, [isPlaying, soundEnabled, state]);
+  }, [effectiveHardMode, isIronFinalAttempt, isPlaying, soundEnabled, state]);
 
   // Keyboard Speedflow: 1-6 fill/toggle card, Enter submit, Z undo, H clue, ArrowUp/Down move slot cursor
   useEffect(() => {
@@ -668,6 +698,11 @@ export function App() {
       }
 
       if (event.key === 'h' || event.key === 'H') {
+        if (isIronFinalAttempt) {
+          event.preventDefault();
+          setErrorMsg('Iron Forge rule: Top Comment Clues are disabled on your final attempt.');
+          return;
+        }
         if (state.revealedHints.length < state.puzzle.totalHints) {
           event.preventDefault();
           void handleRevealHint();
@@ -733,22 +768,27 @@ export function App() {
     setSharing(true);
     setShareNotice(null);
     try {
-      const res = state.communityMeta
-        ? await postCommunityShare(state.communityMeta.puzzleId)
-        : await postShareComment(state.activeDateKey);
-      await copyTextSafe(res.markdown);
-      setShareNotice(res.message);
-      setState((prev) =>
-        prev
-          ? {
-              ...prev,
-              recentShares: res.recentShares,
-              progress: { ...prev.progress, sharedToThread: true },
-            }
-          : prev,
-      );
-    } catch (err) {
-      setShareNotice(err instanceof Error ? err.message : 'Unable to post comment right now.');
+      const outcome = await executeShareWithFallback({
+        postShare: () =>
+          state.communityMeta
+            ? postCommunityShare(state.communityMeta.puzzleId)
+            : postShareComment(state.activeDateKey),
+        fallbackMarkdown: state.shareMarkdown,
+        copyText: copyTextSafe,
+      });
+      setShareNotice(outcome.notice);
+      if (outcome.ok && outcome.response) {
+        const res = outcome.response;
+        setState((prev) =>
+          prev
+            ? {
+                ...prev,
+                recentShares: res.recentShares,
+                progress: { ...prev.progress, sharedToThread: true },
+              }
+            : prev,
+        );
+      }
     } finally {
       setSharing(false);
     }
@@ -1051,6 +1091,11 @@ export function App() {
               {state.communityMeta && (
                 <span className="kf-community-banner-chip" data-testid="community-play-badge">
                   UGC · by {state.communityMeta.authorUsername}
+                </span>
+              )}
+              {!state.communityMeta && puzzle.promotedBy && (
+                <span className="kf-community-banner-chip" data-testid="promoted-ugc-badge">
+                  Community Winner · by {puzzle.promotedBy}
                 </span>
               )}
               <span className="kf-meta-tag">{puzzle.category}</span>
@@ -1562,11 +1607,14 @@ export function App() {
                     type="button"
                     className="kf-hint-btn"
                     data-testid="reveal-hint-btn"
+                    disabled={isIronFinalAttempt}
                     onClick={() => void handleRevealHint()}
                   >
                     <ClueIcon />
                     <span>
-                      Reveal Clue ({revealedHints.length}/{puzzle.totalHints})
+                      {isIronFinalAttempt
+                        ? 'Clues disabled on final Iron try'
+                        : `Reveal Clue (${revealedHints.length}/${puzzle.totalHints})`}
                     </span>
                   </button>
                 )}

@@ -35,8 +35,26 @@ export function padIssueNumber(issueNumber: number): string {
   return String(Math.max(1, issueNumber)).padStart(3, '0');
 }
 
+/**
+ * Strips Reddit Markdown link syntax, bare URLs, and formatting characters from
+ * user-provided text before interpolating into shared comments.
+ */
+export function sanitizeShareInlineText(raw: unknown, maxLen = 96): string {
+  if (typeof raw !== 'string') {
+    return '';
+  }
+  return raw
+    .replace(/\[([^\]]*)\]\(([^)]*)\)/g, '$1')
+    .replace(/(?:https?:\/\/|www\.|ftp:\/\/|javascript:|data:)[^\s)>\]]*/gi, '')
+    .replace(/[*_`~<>[\]()\r\n]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen)
+    .trim();
+}
+
 export function generateSpoilerFreeShareMarkdown(params: {
-  puzzle: Pick<PublicPuzzlePayload, 'issueNumber' | 'title' | 'category'>;
+  puzzle: Pick<PublicPuzzlePayload, 'issueNumber' | 'title' | 'category' | 'promotedBy'>;
   status: GameStatus;
   attempts: AttemptRecord[];
   elapsedSeconds: number | null;
@@ -57,10 +75,17 @@ export function generateSpoilerFreeShareMarkdown(params: {
     crowdConsensus,
     communityAuthor,
   } = params;
-  const isCommunity = Boolean(communityAuthor);
+  const safeCommunityAuthor = communityAuthor ? sanitizeShareInlineText(communityAuthor, 32) : '';
+  const safePromotedBy = puzzle.promotedBy ? sanitizeShareInlineText(puzzle.promotedBy, 32) : '';
+  const safeTitle = sanitizeShareInlineText(puzzle.title, 84) || 'Daily Thread';
+  const safeCategory = sanitizeShareInlineText(puzzle.category, 32) || 'Reddit';
+
+  const isCommunity = Boolean(safeCommunityAuthor);
   const editionBadge = isCommunity
-    ? `**KarmaForge Community** (by ${communityAuthor})`
-    : `**KarmaForge #${padIssueNumber(puzzle.issueNumber)}**`;
+    ? `**KarmaForge Community** (by ${safeCommunityAuthor})`
+    : safePromotedBy
+      ? `**KarmaForge #${padIssueNumber(puzzle.issueNumber)}** (Community Winner by ${safePromotedBy})`
+      : `**KarmaForge #${padIssueNumber(puzzle.issueNumber)}**`;
   const maxAttempts = getMaxAttempts(hardMode);
   const moveScore = status === 'won' ? `${attempts.length}/${maxAttempts}` : `X/${maxAttempts}`;
   const gridLines = attempts.map(formatAttemptRowEmoji);
@@ -94,12 +119,12 @@ export function generateSpoilerFreeShareMarkdown(params: {
     : '> 🔒 Thread locked for today, try tomorrow’s Community Forge winner!';
 
   const footerLine = isCommunity
-    ? `Play ${communityAuthor}’s community thread in Community Forge (spoiler-free!).`
+    ? `Play ${safeCommunityAuthor}’s community thread in Community Forge (spoiler-free!).`
     : 'Forge today’s 4-link subreddit thread in 60s (spoiler-free!).';
 
   return [
     `${lastRow} ${editionBadge}${ironTag} | ${moveScore} moves (${timeText}${hintSuffix}) | ${streakPart}`,
-    `*${puzzle.category}: "${puzzle.title}"*`,
+    `*${safeCategory}: "${safeTitle}"*`,
     comboLine,
     '',
     ...gridLines,

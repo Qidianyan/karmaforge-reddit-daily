@@ -6,7 +6,7 @@ import {
   formatDurationCompact,
   getMaxAttempts,
   padIssueNumber,
-} from '../../shared/index.js';
+} from '../../shared/client.js';
 import type {
   ArchiveEditionSummary,
   CreatorLeaderboardEntry,
@@ -15,7 +15,7 @@ import type {
   LeaderboardEntry,
   PuzzleCategory,
   SharedCommentItem,
-} from '../../shared/index.js';
+} from '../../shared/client.js';
 import { BadgeVault } from './BadgeVault.js';
 import { AnvilIcon } from './BrandMark.js';
 import { BroadsheetDialog } from './BroadsheetDialog.js';
@@ -128,6 +128,11 @@ export function ResultModal({
             <span className="kf-iron-crest" data-testid="iron-forge-badge">
               <AnvilIcon />
               <span>IRON FORGE</span>
+            </span>
+          )}
+          {!isCommunity && puzzle.promotedBy && (
+            <span className="kf-creator-karma-pill" data-testid="promoted-winner-pill">
+              Community Winner · by {puzzle.promotedBy}
             </span>
           )}
           {isCommunity && won && communityMeta && (

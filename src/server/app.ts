@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import type { Express, Request, Response } from 'express';
-import { getPuzzleForDate, getUtcDateKey, padIssueNumber } from '../shared/index.js';
+import { getUtcDateKey } from '../shared/index.js';
 import type {
   CommunityForgeDraftInput,
   CommunityVoteRequestBody,
@@ -29,6 +29,7 @@ import {
   readTopForgers,
   resolveDateKey,
   toggleCommunityVote,
+  triggerDailyPost,
 } from './service.js';
 import type { KvStore, RuntimeBridge } from './storage.js';
 
@@ -41,6 +42,16 @@ export interface AppDependencies {
 function sendError(res: Response, err: unknown, statusCode = 400): void {
   const message = err instanceof Error ? err.message : 'Unexpected server error';
   res.status(statusCode).json({ error: message });
+}
+
+function asPlainObject(raw: unknown, label = 'request body'): Record<string, unknown> {
+  if (raw === undefined || raw === null) {
+    return {};
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`Invalid ${label}: expected a JSON object.`);
+  }
+  return raw as Record<string, unknown>;
 }
 
 export function createKarmaForgeApp(deps: AppDependencies): Express {
@@ -61,8 +72,14 @@ export function createKarmaForgeApp(deps: AppDependencies): Express {
   app.get('/api/state', async (req: Request, res: Response) => {
     try {
       const actor = await bridge.getRequestActor(req);
-      const dateParam = typeof req.query.date === 'string' ? req.query.date : undefined;
-      const state = await buildGameState(store, bridge, actor, dateParam);
+      const todayUtc = getUtcDateKey();
+      const queryDate =
+        req.query.date !== undefined
+          ? (req.query.date as string)
+          : actor.postDateKey && actor.postDateKey <= todayUtc
+            ? actor.postDateKey
+            : undefined;
+      const state = await buildGameState(store, bridge, actor, queryDate);
       res.json(state);
     } catch (err) {
       sendError(res, err, 400);
@@ -72,7 +89,7 @@ export function createKarmaForgeApp(deps: AppDependencies): Express {
   app.post('/api/guess', async (req: Request, res: Response) => {
     try {
       const actor = await bridge.getRequestActor(req);
-      const body = (req.body ?? {}) as GuessRequestBody;
+      const body = asPlainObject(req.body, 'guess payload') as unknown as GuessRequestBody;
       const state = await handleGuessSubmission(store, bridge, actor, body);
       res.json(state);
     } catch (err) {
@@ -83,7 +100,7 @@ export function createKarmaForgeApp(deps: AppDependencies): Express {
   app.post('/api/hint', async (req: Request, res: Response) => {
     try {
       const actor = await bridge.getRequestActor(req);
-      const body = (req.body ?? {}) as HintRequestBody;
+      const body = asPlainObject(req.body, 'hint payload') as unknown as HintRequestBody;
       const state = await handleHintUnlock(store, bridge, actor, body);
       res.json(state);
     } catch (err) {
@@ -94,7 +111,7 @@ export function createKarmaForgeApp(deps: AppDependencies): Express {
   app.post('/api/share-comment', async (req: Request, res: Response) => {
     try {
       const actor = await bridge.getRequestActor(req);
-      const body = (req.body ?? {}) as ShareCommentRequestBody;
+      const body = asPlainObject(req.body, 'share payload') as unknown as ShareCommentRequestBody;
       const result = await handleShareComment(store, bridge, actor, body);
       res.json(result);
     } catch (err) {
@@ -116,7 +133,7 @@ export function createKarmaForgeApp(deps: AppDependencies): Express {
     try {
       const actor = await bridge.getRequestActor(req);
       const todayUtc = getUtcDateKey();
-      const dateParam = typeof req.query.date === 'string' ? req.query.date : undefined;
+      const dateParam = req.query.date !== undefined ? (req.query.date as string) : undefined;
       const dateKey = resolveDateKey(dateParam, todayUtc);
       const [stats, fullLeaderboard, recentShares, topForgers] = await Promise.all([
         readDailyStats(store, dateKey),
@@ -150,7 +167,7 @@ export function createKarmaForgeApp(deps: AppDependencies): Express {
   app.post('/api/community/puzzles', async (req: Request, res: Response) => {
     try {
       const actor = await bridge.getRequestActor(req);
-      const draft = (req.body ?? {}) as CommunityForgeDraftInput;
+      const draft = asPlainObject(req.body, 'community draft') as unknown as CommunityForgeDraftInput;
       const created = await createCommunityPuzzle(store, actor, draft);
       res.status(201).json(created);
     } catch (err) {
@@ -161,7 +178,7 @@ export function createKarmaForgeApp(deps: AppDependencies): Express {
   app.post('/api/community/vote', async (req: Request, res: Response) => {
     try {
       const actor = await bridge.getRequestActor(req);
-      const body = (req.body ?? {}) as CommunityVoteRequestBody;
+      const body = asPlainObject(req.body, 'vote payload') as unknown as CommunityVoteRequestBody;
       const voted = await toggleCommunityVote(store, actor, body);
       res.json(voted);
     } catch (err) {
@@ -184,7 +201,7 @@ export function createKarmaForgeApp(deps: AppDependencies): Express {
     try {
       const actor = await bridge.getRequestActor(req);
       const puzzleId = String(req.params.puzzleId ?? '');
-      const body = (req.body ?? {}) as GuessRequestBody;
+      const body = asPlainObject(req.body, 'guess payload') as unknown as GuessRequestBody;
       const state = await handleCommunityGuess(store, bridge, actor, puzzleId, body);
       res.json(state);
     } catch (err) {
@@ -196,7 +213,8 @@ export function createKarmaForgeApp(deps: AppDependencies): Express {
     try {
       const actor = await bridge.getRequestActor(req);
       const puzzleId = String(req.params.puzzleId ?? '');
-      const state = await handleCommunityHint(store, bridge, actor, puzzleId);
+      const body = asPlainObject(req.body, 'hint payload') as { hardMode?: boolean };
+      const state = await handleCommunityHint(store, bridge, actor, puzzleId, new Date(), body);
       res.json(state);
     } catch (err) {
       sendError(res, err, 400);
@@ -215,39 +233,20 @@ export function createKarmaForgeApp(deps: AppDependencies): Express {
   });
 
   // Devvit internal lifecycle triggers (app install, mod menu, daily UTC midnight scheduler).
-  const handleCreateDailyPost = async (req: Request, res: Response) => {
-    try {
-      const actor = await bridge.getRequestActor(req);
-      const todayUtc = getUtcDateKey();
-      const { puzzle, issueNumber } = getPuzzleForDate(todayUtc);
-      const title = `KarmaForge #${padIssueNumber(issueNumber)} · ${puzzle.title} (${todayUtc})`;
-
-      if (bridge.createDailyPost) {
-        const created = await bridge.createDailyPost({
-          subredditName: actor.subredditName,
-          title,
-        });
-        res.json({
-          navigateTo: created.url,
-          showToast: `Published ${title}`,
-          postId: created.postId,
-        });
-        return;
+  const makeDailyPostHandler =
+    (allowDuplicate: boolean) => async (req: Request, res: Response) => {
+      try {
+        const actor = await bridge.getRequestActor(req);
+        const result = await triggerDailyPost(store, bridge, actor, { allowDuplicate });
+        res.json(result);
+      } catch (err) {
+        sendError(res, err, 500);
       }
+    };
 
-      res.json({
-        ok: true,
-        title,
-        message: 'Daily post handler ready (connect Devvit runtime to publish directly to Reddit).',
-      });
-    } catch (err) {
-      sendError(res, err, 500);
-    }
-  };
-
-  app.post('/internal/on-app-install', handleCreateDailyPost);
-  app.post('/internal/menu/post-create', handleCreateDailyPost);
-  app.post('/internal/cron/daily-post', handleCreateDailyPost);
+  app.post('/internal/on-app-install', makeDailyPostHandler(false));
+  app.post('/internal/menu/post-create', makeDailyPostHandler(true));
+  app.post('/internal/cron/daily-post', makeDailyPostHandler(false));
 
   if (staticClientDir && fs.existsSync(staticClientDir)) {
     app.use(express.static(staticClientDir));

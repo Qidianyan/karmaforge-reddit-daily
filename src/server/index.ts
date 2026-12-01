@@ -1,6 +1,7 @@
 import { context, createServer, getServerPort, reddit, redis } from '@devvit/web/server';
 import type { Request } from 'express';
 import { createKarmaForgeApp } from './app.js';
+import { resolveDevvitActor } from './devvitActor.js';
 import type { KvStore, RequestActor, RuntimeBridge } from './storage.js';
 
 /**
@@ -13,11 +14,27 @@ const devvitRedisStore: KvStore = {
   async set(key, value) {
     await redis.set(key, value);
   },
+  async setIfAbsent(key, value, ttlSeconds) {
+    const result = await redis.set(key, value, {
+      nx: true,
+      ...(ttlSeconds && ttlSeconds > 0
+        ? { expiration: new Date(Date.now() + ttlSeconds * 1000) }
+        : {}),
+    });
+    return result === 'OK';
+  },
+  async del(key) {
+    await redis.del(key);
+  },
   async hGetAll(key) {
     return redis.hGetAll(key);
   },
   async hSet(key, fieldValues) {
     await redis.hSet(key, fieldValues);
+  },
+  async hSetNX(key, field, value) {
+    const inserted = await redis.hSetNX(key, field, value);
+    return inserted === 1;
   },
   async hIncrBy(key, field, value) {
     return redis.hIncrBy(key, field, value);
@@ -35,18 +52,33 @@ const devvitRedisStore: KvStore = {
 
 const devvitBridge: RuntimeBridge = {
   runtimeMode: 'devvit',
-  async getRequestActor(_req: Request): Promise<RequestActor> {
-    const rawUserId = context.userId ?? 't2_anonymous';
-    const usernameFromApi = await reddit.getCurrentUsername().catch(() => undefined);
-    const username = usernameFromApi ? `u/${usernameFromApi}` : 'u/Redditor';
-    return {
-      userId: rawUserId,
-      username,
-      subredditName: context.subredditName ?? 'r/KarmaForgeDaily',
-      postId: context.postId ?? null,
-    };
+  async getRequestActor(req: Request): Promise<RequestActor> {
+    const fetchedUsername = context.userId
+      ? await reddit.getCurrentUsername().catch(() => undefined)
+      : undefined;
+    return resolveDevvitActor(
+      {
+        userId: context.userId,
+        loid: context.loid,
+        username: context.username,
+        subredditName: context.subredditName,
+        postId: context.postId,
+        postData: context.postData,
+      },
+      {
+        fetchedUsername,
+        guestHint: req.header('x-karmaforge-guest') ?? undefined,
+      },
+    );
   },
-  async submitSpoilerFreeComment({ postId, text }) {
+  async submitSpoilerFreeComment({ postId, text, isAuthenticated }) {
+    if (isAuthenticated === false || !context.userId) {
+      return {
+        postedTo: 'clipboard-only',
+        commentId: null,
+        message: 'Sign in to Reddit to post directly — copied your spoiler-free grid to clipboard!',
+      };
+    }
     if (!postId || !postId.startsWith('t3_')) {
       return {
         postedTo: 'clipboard-only',
@@ -67,11 +99,15 @@ const devvitBridge: RuntimeBridge = {
       message: 'Posted your spoiler-free KarmaForge grid straight to this thread!',
     };
   },
-  async createDailyPost({ subredditName, title }) {
+  async createDailyPost({ subredditName, title, dateKey, puzzleId }) {
     const cleanSub = subredditName.replace(/^r\//, '');
     const post = await reddit.submitCustomPost({
       subredditName: cleanSub,
       title,
+      postData: {
+        dateKey,
+        puzzleId,
+      },
     });
     return {
       postId: post.id,

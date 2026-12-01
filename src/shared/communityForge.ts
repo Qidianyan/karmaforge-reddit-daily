@@ -1,4 +1,4 @@
-import { addUtcDays } from './daily.js';
+import { addUtcDays } from './calendar.js';
 import type {
   BridgeCard,
   CommunityForgeCardInput,
@@ -108,7 +108,22 @@ export function getTomorrowUtcDateKey(todayUtc: string): string {
   return addUtcDays(todayUtc, 1);
 }
 
-export function normalizeSubredditName(raw: string): string {
+const EXTERNAL_LINK_PATTERN =
+  /(?:\[[^\]]*\]\(\s*(?:https?:|\/\/|www\.|ftp:|javascript:|data:)[^)]*\)|(?:https?:\/\/|www\.|ftp:\/\/|javascript:|data:)[^\s)>\]]+)/i;
+const MARKDOWN_LINK_GLOBAL = /\[([^\]]*)\]\(([^)]*)\)/g;
+const BARE_URL_GLOBAL = /(?:https?:\/\/|www\.|ftp:\/\/|javascript:|data:)[^\s)>\]]*/gi;
+
+export function containsExternalLink(raw: unknown): boolean {
+  if (typeof raw !== 'string') {
+    return false;
+  }
+  return EXTERNAL_LINK_PATTERN.test(raw);
+}
+
+export function normalizeSubredditName(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    return 'r/KarmaForgeDaily';
+  }
   const cleaned = raw
     .trim()
     .replace(/^\/?r\//i, '')
@@ -117,16 +132,26 @@ export function normalizeSubredditName(raw: string): string {
   return cleaned.length > 0 ? `r/${cleaned}` : 'r/KarmaForgeDaily';
 }
 
-function cleanText(raw: string, maxLen: number): string {
-  return raw.replace(/\s+/g, ' ').trim().slice(0, maxLen);
+export function cleanText(raw: unknown, maxLen: number): string {
+  if (typeof raw !== 'string') {
+    return '';
+  }
+  return raw
+    .replace(MARKDOWN_LINK_GLOBAL, '$1')
+    .replace(BARE_URL_GLOBAL, '')
+    .replace(/[*_`~<>]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen)
+    .trim();
 }
 
-function isValidCategory(value: string): value is PuzzleCategory {
-  return (COMMUNITY_CATEGORIES as readonly string[]).includes(value);
+function isValidCategory(value: unknown): value is PuzzleCategory {
+  return typeof value === 'string' && (COMMUNITY_CATEGORIES as readonly string[]).includes(value);
 }
 
-function isValidDifficulty(value: string): value is PuzzleDifficulty {
-  return (COMMUNITY_DIFFICULTIES as readonly string[]).includes(value);
+function isValidDifficulty(value: unknown): value is PuzzleDifficulty {
+  return typeof value === 'string' && (COMMUNITY_DIFFICULTIES as readonly string[]).includes(value);
 }
 
 /**
@@ -136,18 +161,30 @@ function isValidDifficulty(value: string): value is PuzzleDifficulty {
 export function validateCommunityPuzzleDraft(
   draft: CommunityForgeDraftInput,
 ): CommunityForgeValidationResult {
+  if (!draft || typeof draft !== 'object' || Array.isArray(draft)) {
+    return {
+      ok: false,
+      errors: ['Invalid Community Forge draft payload.'],
+      fieldErrors: { title: 'Invalid Community Forge draft payload.' },
+      readinessPct: 0,
+    };
+  }
+
   const errors: string[] = [];
   const fieldErrors: Record<string, string> = {};
 
-  const title = cleanText(draft.title ?? '', 84);
-  const openingTitle = cleanText(draft.openingTitle ?? '', 120);
-  const finaleTitle = cleanText(draft.finaleTitle ?? '', 120);
-  const hintText = cleanText(draft.hintText ?? '', 180);
+  const title = cleanText(draft.title, 84);
+  const openingTitle = cleanText(draft.openingTitle, 120);
+  const finaleTitle = cleanText(draft.finaleTitle, 120);
+  const hintText = cleanText(draft.hintText, 180);
 
   let checksPassed = 0;
   const totalChecks = 10;
 
-  if (title.length < 6) {
+  if (containsExternalLink(draft.title)) {
+    fieldErrors.title = 'External links and URLs are not allowed in puzzle headlines.';
+    errors.push(fieldErrors.title);
+  } else if (title.length < 6) {
     fieldErrors.title = 'Enter a puzzle title (at least 6 characters).';
     errors.push(fieldErrors.title);
   } else {
@@ -161,14 +198,20 @@ export function validateCommunityPuzzleDraft(
     checksPassed += 1;
   }
 
-  if (openingTitle.length < 10) {
+  if (containsExternalLink(draft.openingTitle) || containsExternalLink(draft.openingExcerpt)) {
+    fieldErrors.openingTitle = 'External links and URLs are not allowed in Opening Post.';
+    errors.push(fieldErrors.openingTitle);
+  } else if (openingTitle.length < 10) {
     fieldErrors.openingTitle = 'Opening Post needs at least 10 characters.';
     errors.push(fieldErrors.openingTitle);
   } else {
     checksPassed += 1;
   }
 
-  if (finaleTitle.length < 10) {
+  if (containsExternalLink(draft.finaleTitle) || containsExternalLink(draft.finaleExcerpt)) {
+    fieldErrors.finaleTitle = 'External links and URLs are not allowed in Finale Post.';
+    errors.push(fieldErrors.finaleTitle);
+  } else if (finaleTitle.length < 10) {
     fieldErrors.finaleTitle = 'Finale Post needs at least 10 characters.';
     errors.push(fieldErrors.finaleTitle);
   } else {
@@ -185,8 +228,14 @@ export function validateCommunityPuzzleDraft(
   } else {
     let validLinks = 0;
     links.forEach((card, idx) => {
-      const cardTitle = cleanText(card?.title ?? '', 96);
+      const safeCard = card && typeof card === 'object' ? card : { title: '', summary: '' };
       const key = `link_${idx}`;
+      if (containsExternalLink(safeCard.title) || containsExternalLink(safeCard.summary)) {
+        fieldErrors[key] = `Link #${idx + 1} cannot contain external links or URLs.`;
+        errors.push(fieldErrors[key]!);
+        return;
+      }
+      const cardTitle = cleanText(safeCard.title, 96);
       if (cardTitle.length < 6) {
         fieldErrors[key] = `Link #${idx + 1} needs a headline of at least 6 characters.`;
         errors.push(fieldErrors[key]!);
@@ -210,8 +259,14 @@ export function validateCommunityPuzzleDraft(
   } else {
     let validTrolls = 0;
     trolls.forEach((card, idx) => {
-      const cardTitle = cleanText(card?.title ?? '', 96);
+      const safeCard = card && typeof card === 'object' ? card : { title: '', summary: '' };
       const key = `troll_${idx}`;
+      if (containsExternalLink(safeCard.title) || containsExternalLink(safeCard.summary)) {
+        fieldErrors[key] = `Red Herring #${idx + 1} cannot contain external links or URLs.`;
+        errors.push(fieldErrors[key]!);
+        return;
+      }
+      const cardTitle = cleanText(safeCard.title, 96);
       if (cardTitle.length < 6) {
         fieldErrors[key] = `Red Herring #${idx + 1} needs at least 6 characters.`;
         errors.push(fieldErrors[key]!);
@@ -229,7 +284,10 @@ export function validateCommunityPuzzleDraft(
     checksPassed += validTrolls;
   }
 
-  if (hintText.length > 0 && hintText.length < 10) {
+  if (containsExternalLink(draft.hintText)) {
+    fieldErrors.hintText = 'External links and URLs are not allowed in Top Comment Clue.';
+    errors.push(fieldErrors.hintText);
+  } else if (hintText.length > 0 && hintText.length < 10) {
     fieldErrors.hintText = 'Optional Top Comment Clue should be at least 10 characters if provided.';
     errors.push(fieldErrors.hintText);
   }
@@ -265,14 +323,18 @@ export function sanitizeCommunityDraft(draft: CommunityForgeDraftInput): {
   trolls: [CommunityForgeCardInput, CommunityForgeCardInput];
   hintText: string;
 } {
-  const defaultSub = normalizeSubredditName(draft.subreddit || 'r/KarmaForgeDaily');
+  const defaultSub = normalizeSubredditName(draft.subreddit);
 
-  const sanitizeCard = (card: CommunityForgeCardInput, fallbackTag: string): CommunityForgeCardInput => ({
-    subreddit: normalizeSubredditName(card.subreddit || defaultSub),
-    tag: cleanText(card.tag || fallbackTag, 22) || fallbackTag,
-    title: cleanText(card.title, 96),
-    summary: cleanText(card.summary || card.title, 140),
-  });
+  const sanitizeCard = (card: CommunityForgeCardInput, fallbackTag: string): CommunityForgeCardInput => {
+    const safeTitle = cleanText(card?.title, 96);
+    const safeSummary = cleanText(card?.summary, 140);
+    return {
+      subreddit: normalizeSubredditName(typeof card?.subreddit === 'string' && card.subreddit ? card.subreddit : defaultSub),
+      tag: cleanText(card?.tag, 22) || fallbackTag,
+      title: safeTitle,
+      summary: safeSummary || safeTitle,
+    };
+  };
 
   return {
     title: cleanText(draft.title, 84),
@@ -281,10 +343,10 @@ export function sanitizeCommunityDraft(draft: CommunityForgeDraftInput): {
     difficulty: isValidDifficulty(draft.difficulty) ? draft.difficulty : 'Spicy',
     openingTitle: cleanText(draft.openingTitle, 120),
     openingExcerpt:
-      cleanText(draft.openingExcerpt ?? '', 180) || 'Community-forged opening thread anchor.',
+      cleanText(draft.openingExcerpt, 180) || 'Community-forged opening thread anchor.',
     finaleTitle: cleanText(draft.finaleTitle, 120),
     finaleExcerpt:
-      cleanText(draft.finaleExcerpt ?? '', 180) || 'Community-forged finale thread destination.',
+      cleanText(draft.finaleExcerpt, 180) || 'Community-forged finale thread destination.',
     links: [
       sanitizeCard(draft.links[0]!, 'Link 1'),
       sanitizeCard(draft.links[1]!, 'Link 2'),
@@ -296,7 +358,7 @@ export function sanitizeCommunityDraft(draft: CommunityForgeDraftInput): {
       sanitizeCard(draft.trolls[1]!, 'Decoy'),
     ],
     hintText:
-      cleanText(draft.hintText ?? '', 180) ||
+      cleanText(draft.hintText, 180) ||
       'Follow the causal handoff from the Opening Post rather than surface keywords.',
   };
 }

@@ -5,8 +5,11 @@ import type { Request } from 'express';
 export interface KvStore {
   get(key: string): Promise<string | undefined>;
   set(key: string, value: string): Promise<void>;
+  setIfAbsent(key: string, value: string, ttlSeconds?: number): Promise<boolean>;
+  del(key: string): Promise<void>;
   hGetAll(key: string): Promise<Record<string, string>>;
   hSet(key: string, fieldValues: Record<string, string>): Promise<void>;
+  hSetNX(key: string, field: string, value: string): Promise<boolean>;
   hIncrBy(key: string, field: string, value: number): Promise<number>;
   zAdd(key: string, member: string, score: number): Promise<void>;
   zRange(key: string, start: number, stop: number): Promise<Array<{ member: string; score: number }>>;
@@ -18,6 +21,8 @@ export interface RequestActor {
   username: string;
   subredditName: string;
   postId: string | null;
+  postDateKey?: string | null;
+  isAuthenticated?: boolean;
 }
 
 export interface RuntimeBridge {
@@ -27,6 +32,7 @@ export interface RuntimeBridge {
     postId: string | null;
     text: string;
     username: string;
+    isAuthenticated?: boolean;
   }): Promise<{
     postedTo: 'reddit' | 'local' | 'clipboard-only';
     commentId: string | null;
@@ -35,17 +41,72 @@ export interface RuntimeBridge {
   createDailyPost?(params: {
     subredditName: string;
     title: string;
+    dateKey: string;
+    puzzleId: string;
   }): Promise<{ postId: string; url: string }>;
 }
 
 interface LocalStoreSnapshot {
   strings: Record<string, string>;
+  expirations?: Record<string, number>;
   hashes: Record<string, Record<string, string>>;
   zsets: Record<string, Record<string, number>>;
 }
 
 function emptySnapshot(): LocalStoreSnapshot {
-  return { strings: {}, hashes: {}, zsets: {} };
+  return { strings: {}, expirations: {}, hashes: {}, zsets: {} };
+}
+
+const storeLockQueues = new WeakMap<KvStore, Map<string, Promise<unknown>>>();
+
+/**
+ * Serializes concurrent mutations on the same store & logical lockKey in-process,
+ * reinforced by a distributed `setIfAbsent` Redis lock for multi-worker deployments.
+ */
+export async function withStoreLock<T>(
+  store: KvStore,
+  lockKey: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  let queues = storeLockQueues.get(store);
+  if (!queues) {
+    queues = new Map();
+    storeLockQueues.set(store, queues);
+  }
+
+  const prev = queues.get(lockKey) ?? Promise.resolve();
+  let releaseQueue!: () => void;
+  const current = new Promise<void>((resolve) => {
+    releaseQueue = resolve;
+  });
+  const chained = prev.catch(() => undefined).then(() => current);
+  queues.set(lockKey, chained);
+
+  await prev.catch(() => undefined);
+
+  const distLockKey = `kf:lock:${lockKey}`;
+  const token = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  let acquiredDist = false;
+
+  try {
+    for (let attempt = 0; attempt < 25; attempt += 1) {
+      acquiredDist = await store.setIfAbsent(distLockKey, token, 15);
+      if (acquiredDist) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+
+    return await fn();
+  } finally {
+    if (acquiredDist) {
+      await store.del(distLockKey).catch(() => undefined);
+    }
+    releaseQueue();
+    if (queues.get(lockKey) === chained) {
+      queues.delete(lockKey);
+    }
+  }
 }
 
 /**
@@ -61,6 +122,14 @@ export class FileBackedKvStore implements KvStore {
     this.data = this.loadFromDisk();
   }
 
+  private pruneIfExpired(key: string): void {
+    const exp = this.data.expirations?.[key];
+    if (typeof exp === 'number' && Date.now() >= exp) {
+      delete this.data.strings[key];
+      delete this.data.expirations![key];
+    }
+  }
+
   private loadFromDisk(): LocalStoreSnapshot {
     if (!this.filePath) {
       return emptySnapshot();
@@ -73,6 +142,7 @@ export class FileBackedKvStore implements KvStore {
       const parsed = JSON.parse(raw) as Partial<LocalStoreSnapshot>;
       return {
         strings: parsed.strings ?? {},
+        expirations: parsed.expirations ?? {},
         hashes: parsed.hashes ?? {},
         zsets: parsed.zsets ?? {},
       };
@@ -93,11 +163,39 @@ export class FileBackedKvStore implements KvStore {
   }
 
   async get(key: string): Promise<string | undefined> {
+    this.pruneIfExpired(key);
     return this.data.strings[key];
   }
 
   async set(key: string, value: string): Promise<void> {
     this.data.strings[key] = value;
+    if (this.data.expirations) {
+      delete this.data.expirations[key];
+    }
+    this.flushToDisk();
+  }
+
+  async setIfAbsent(key: string, value: string, ttlSeconds?: number): Promise<boolean> {
+    this.pruneIfExpired(key);
+    if (Object.prototype.hasOwnProperty.call(this.data.strings, key)) {
+      return false;
+    }
+    this.data.strings[key] = value;
+    if (ttlSeconds && ttlSeconds > 0) {
+      this.data.expirations ??= {};
+      this.data.expirations[key] = Date.now() + ttlSeconds * 1000;
+    }
+    this.flushToDisk();
+    return true;
+  }
+
+  async del(key: string): Promise<void> {
+    delete this.data.strings[key];
+    if (this.data.expirations) {
+      delete this.data.expirations[key];
+    }
+    delete this.data.hashes[key];
+    delete this.data.zsets[key];
     this.flushToDisk();
   }
 
@@ -109,6 +207,16 @@ export class FileBackedKvStore implements KvStore {
     const existing = this.data.hashes[key] ?? {};
     this.data.hashes[key] = { ...existing, ...fieldValues };
     this.flushToDisk();
+  }
+
+  async hSetNX(key: string, field: string, value: string): Promise<boolean> {
+    const existing = this.data.hashes[key] ?? {};
+    if (Object.prototype.hasOwnProperty.call(existing, field)) {
+      return false;
+    }
+    this.data.hashes[key] = { ...existing, [field]: value };
+    this.flushToDisk();
+    return true;
   }
 
   async hIncrBy(key: string, field: string, value: number): Promise<number> {

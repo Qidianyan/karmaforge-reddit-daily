@@ -1,4 +1,4 @@
-import { COLLECTIBLE_BADGES } from '../../shared/index.js';
+import { COLLECTIBLE_BADGES } from '../../shared/client.js';
 
 interface BadgeVaultProps {
   currentStreak: number;

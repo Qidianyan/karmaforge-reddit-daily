@@ -550,6 +550,110 @@ async function main(): Promise<void> {
       });
 
       await mobileContext.close();
+
+      // ========================================================
+      // 4. ULTRA-NARROW MOBILE VIEWPORT (320 x 568) -> ZERO OVERFLOW IN RANKS & TOP FORGERS
+      // ========================================================
+      const narrowContext = await browser.newContext({
+        viewport: { width: 320, height: 568 },
+        deviceScaleFactor: 2,
+      });
+      const narrowPage = await narrowContext.newPage();
+
+      narrowPage.on('console', (msg) => {
+        if (msg.type() === 'error') {
+          consoleErrors.push(`[320px] ${msg.text()}`);
+        }
+      });
+      narrowPage.on('pageerror', (err) => {
+        pageErrors.push(`[320px] ${err.message}`);
+      });
+      narrowPage.on('response', (res) => {
+        if (res.status() >= 400) {
+          failedRequests.push(`[320px] ${res.status()} ${res.url()}`);
+        }
+      });
+
+      await narrowPage.goto(baseUrl, { waitUntil: 'networkidle' });
+      const assertZeroOverflow320 = async (label: string) => {
+        const metrics = await narrowPage.evaluate(() => {
+          const doc = document.documentElement;
+          const dialog = document.querySelector('dialog[open]');
+          const table = document.querySelector('dialog[open] .kf-lb-table');
+          return {
+            docScroll: doc.scrollWidth,
+            docClient: doc.clientWidth,
+            dialogScroll: dialog ? dialog.scrollWidth : 0,
+            dialogClient: dialog ? dialog.clientWidth : 0,
+            tableScroll: table ? table.scrollWidth : 0,
+            tableClient: table ? table.clientWidth : 0,
+          };
+        });
+        if (
+          metrics.docScroll > metrics.docClient ||
+          (metrics.dialogClient > 0 && metrics.dialogScroll > metrics.dialogClient) ||
+          (metrics.tableClient > 0 && metrics.tableScroll > metrics.tableClient)
+        ) {
+          throw new Error(`320x568 overflow (${label}): ${JSON.stringify(metrics)}`);
+        }
+      };
+
+      await assertZeroOverflow320('daily-board');
+
+      await narrowPage.getByTestId('open-leaderboard-btn').click();
+      await narrowPage.getByTestId('leaderboard-table').waitFor({ state: 'visible' });
+      await assertZeroOverflow320('ranks-daily');
+
+      await narrowPage.getByTestId('ranks-tab-iron').click();
+      await narrowPage.getByTestId('iron-leaderboard-table').waitFor({ state: 'visible' });
+      await assertZeroOverflow320('ranks-iron');
+
+      await narrowPage.getByTestId('ranks-tab-forgers').click();
+      await narrowPage.getByTestId('top-forgers-table').waitFor({ state: 'visible' });
+      await assertZeroOverflow320('ranks-top-forgers');
+
+      await narrowPage.keyboard.press('Escape');
+      await narrowPage.getByTestId('tab-community').click();
+      await narrowPage.getByTestId('community-submit-btn').click();
+      await narrowPage.locator('#cf-link-err-0').waitFor({ state: 'visible' });
+      await narrowPage.locator('#cf-troll-err-0').waitFor({ state: 'visible' });
+      await assertZeroOverflow320('community-forge-errors');
+
+      await narrowContext.close();
+
+      // ========================================================
+      // 5. NEGATIVE CHECK: SHARE COMMENT HTTP 400 CLIPBOARD FALLBACK
+      // ========================================================
+      const fallbackContext = await browser.newContext({
+        viewport: { width: 760, height: 620 },
+        permissions: ['clipboard-read', 'clipboard-write'],
+      });
+      const fallbackPage = await fallbackContext.newPage();
+      fallbackPage.on('pageerror', (err) => {
+        pageErrors.push(`[fallback] ${err.message}`);
+      });
+      await fallbackPage.route('**/api/share-comment', async (route) => {
+        await route.fulfill({
+          status: 400,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'Reddit scope fallback test' }),
+        });
+      });
+      await fallbackPage.goto(baseUrl, { waitUntil: 'networkidle' });
+      await fallbackPage.getByTestId('open-debrief-btn').click();
+      await fallbackPage.getByTestId('post-share-comment-btn').click();
+      await fallbackPage.getByTestId('share-status-notice').waitFor({ state: 'visible' });
+      const fallbackNotice = await fallbackPage.getByTestId('share-status-notice').textContent();
+      const clipboardText = await fallbackPage.evaluate(() => navigator.clipboard.readText());
+      if (
+        !fallbackNotice?.includes('Copied your spoiler-free grid to clipboard') ||
+        !clipboardText.includes('KarmaForge')
+      ) {
+        throw new Error(
+          `Expected clipboard fallback on HTTP 400 share error; notice="${fallbackNotice}", clip="${clipboardText}"`,
+        );
+      }
+      await fallbackContext.close();
     } finally {
       await browser.close();
     }
@@ -564,7 +668,7 @@ async function main(): Promise<void> {
       throw new Error(`Failed HTTP requests detected:\n${failedRequests.join('\n')}`);
     }
 
-    console.log('✅ KarmaForge V6 Playwright E2E PASS — 0 console/page/network errors!');
+    console.log('✅ KarmaForge V7 Playwright E2E PASS — 760px/375px/320px 0 errors, 0 overflow!');
     console.log('   Saved 7 Dark Terminal Geek screenshots:');
     console.log(`   - ${path.join(materialsDir, '01_daily_board.png')}`);
     console.log(`   - ${path.join(materialsDir, '02_midgame_feedback.png')}`);

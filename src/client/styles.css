@@ -2553,6 +2553,7 @@ summary:focus-visible,
 /* Leaderboard Table & Community Feed */
 .kf-lb-table {
   width: 100%;
+  table-layout: fixed;
   border-collapse: collapse;
   font-size: 12px;
 }
@@ -2560,8 +2561,30 @@ summary:focus-visible,
 .kf-lb-table th,
 .kf-lb-table td {
   text-align: left;
-  padding: 8px;
+  padding: 8px 6px;
   border-bottom: 1px solid var(--kf-border);
+  vertical-align: top;
+}
+
+.kf-lb-table th:first-child,
+.kf-lb-table td:first-child {
+  width: 30px;
+}
+
+.kf-lb-table th:nth-child(3),
+.kf-lb-table td:nth-child(3) {
+  width: 56px;
+}
+
+.kf-lb-table th:nth-child(4),
+.kf-lb-table td:nth-child(4) {
+  width: 56px;
+}
+
+.kf-lb-table th:nth-child(5),
+.kf-lb-table td:nth-child(5) {
+  width: 58px;
+  text-align: right;
 }
 
 .kf-lb-table th {
@@ -2578,16 +2601,87 @@ summary:focus-visible,
 
 .kf-lb-user {
   color: var(--kf-ink);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .kf-lb-sub {
   font-size: 11px;
   color: var(--kf-ink-muted);
+  overflow-wrap: anywhere;
 }
 
 .kf-lb-karma {
   color: var(--kf-emerald-ink);
   font-weight: 700;
+}
+
+@media (max-width: 420px) {
+  .kf-dialog {
+    width: calc(100% - 12px);
+  }
+
+  .kf-dialog-head {
+    padding: 8px 10px;
+  }
+
+  .kf-dialog-body {
+    padding: 10px 10px 14px;
+  }
+
+  .kf-ranks-tabs {
+    gap: 2px;
+    padding: 3px;
+  }
+
+  .kf-ranks-tab {
+    padding: 4px 4px;
+    font-size: 10.5px;
+    gap: 3px;
+  }
+
+  .kf-lb-table {
+    font-size: 11px;
+  }
+
+  .kf-lb-table th,
+  .kf-lb-table td {
+    padding: 6px 3px;
+  }
+
+  .kf-lb-table th {
+    font-size: 10.5px;
+  }
+
+  .kf-lb-table th:first-child,
+  .kf-lb-table td:first-child {
+    width: 22px;
+  }
+
+  .kf-lb-table th:nth-child(3),
+  .kf-lb-table td:nth-child(3) {
+    width: 40px;
+  }
+
+  .kf-lb-table th:nth-child(4),
+  .kf-lb-table td:nth-child(4) {
+    width: 40px;
+  }
+
+  .kf-lb-table th:nth-child(5),
+  .kf-lb-table td:nth-child(5) {
+    width: 44px;
+  }
+
+  .kf-you-pill,
+  .kf-lb-iron-tag {
+    margin-left: 0;
+  }
 }
 
 .kf-comment-feed {

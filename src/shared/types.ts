@@ -74,6 +74,8 @@ export interface PublicPuzzlePayload {
   /** Deterministically shuffled 6 bridge cards for this UTC calendar day. */
   cards: PublicBridgeCard[];
   totalHints: number;
+  /** Original creator handle when this edition was promoted from Community Forge voting. */
+  promotedBy?: string | null;
 }
 
 export type SlotVerdict = 'exact' | 'misplaced' | 'wrong';
@@ -252,6 +254,7 @@ export interface GuessRequestBody {
 
 export interface HintRequestBody {
   dateKey?: string;
+  hardMode?: boolean;
 }
 
 export interface ShareCommentRequestBody {
@@ -279,6 +282,7 @@ export interface ArchiveEditionSummary {
   hardMode?: boolean;
   movesUsed: number;
   communitySolves: number;
+  promotedBy?: string | null;
 }
 
 export interface ArchiveResponse {
@@ -321,6 +325,7 @@ export interface CommunityPuzzleSubmission {
   subreddit: string;
   difficulty: PuzzleDifficulty;
   authorUsername: string;
+  authorUserId?: string;
   createdAt: string;
   targetDateUtc: string;
   openingPost: AnchorPost;

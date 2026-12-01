@@ -5,14 +5,14 @@ import {
   COMMUNITY_DIFFICULTIES,
   QUICK_FORGE_PRESETS,
   validateCommunityPuzzleDraft,
-} from '../../shared/index.js';
+} from '../../shared/client.js';
 import type {
   CommunityForgeCardInput,
   CommunityForgeDraftInput,
   CommunityForgeListResponse,
   PuzzleCategory,
   PuzzleDifficulty,
-} from '../../shared/index.js';
+} from '../../shared/client.js';
 import { AnvilIcon, PlayIcon, UpvoteIcon } from './BrandMark.js';
 
 interface CommunityForgeProps {
@@ -500,21 +500,30 @@ export function CommunityForge({
               {draft.links.map((card, idx) => {
                 const errKey = `link_${idx}`;
                 const errText = touchedSubmit ? validation.fieldErrors[errKey] : undefined;
+                const errId = `cf-link-err-${idx}`;
                 return (
-                  <div key={idx} className="kf-link-input-row">
-                    <span className="kf-input-badge kf-input-badge--emerald tabular">{idx + 1}</span>
-                    <input
-                      type="text"
-                      required
-                      minLength={6}
-                      maxLength={96}
-                      aria-label={`Bridge Link ${idx + 1} headline`}
-                      placeholder={`Link #${idx + 1} step headline`}
-                      className="kf-input"
-                      value={card.title}
-                      aria-invalid={errText ? 'true' : 'false'}
-                      onChange={(e) => updateLink(idx, { title: e.target.value })}
-                    />
+                  <div key={idx} className="kf-field">
+                    <div className="kf-link-input-row">
+                      <span className="kf-input-badge kf-input-badge--emerald tabular">{idx + 1}</span>
+                      <input
+                        type="text"
+                        required
+                        minLength={6}
+                        maxLength={96}
+                        aria-label={`Bridge Link ${idx + 1} headline`}
+                        placeholder={`Link #${idx + 1} step headline`}
+                        className="kf-input"
+                        value={card.title}
+                        aria-invalid={errText ? 'true' : 'false'}
+                        aria-describedby={errText ? errId : undefined}
+                        onChange={(e) => updateLink(idx, { title: e.target.value })}
+                      />
+                    </div>
+                    {errText && (
+                      <span id={errId} className="kf-field-error">
+                        Error: {errText}
+                      </span>
+                    )}
                   </div>
                 );
               })}
@@ -527,21 +536,30 @@ export function CommunityForge({
               {draft.trolls.map((card, idx) => {
                 const errKey = `troll_${idx}`;
                 const errText = touchedSubmit ? validation.fieldErrors[errKey] : undefined;
+                const errId = `cf-troll-err-${idx}`;
                 return (
-                  <div key={idx} className="kf-link-input-row">
-                    <span className="kf-input-badge kf-input-badge--amber tabular">T{idx + 1}</span>
-                    <input
-                      type="text"
-                      required
-                      minLength={6}
-                      maxLength={96}
-                      aria-label={`Red Herring Troll ${idx + 1} headline`}
-                      placeholder={`Plausible decoy myth #${idx + 1}`}
-                      className="kf-input"
-                      value={card.title}
-                      aria-invalid={errText ? 'true' : 'false'}
-                      onChange={(e) => updateTroll(idx, { title: e.target.value })}
-                    />
+                  <div key={idx} className="kf-field">
+                    <div className="kf-link-input-row">
+                      <span className="kf-input-badge kf-input-badge--amber tabular">T{idx + 1}</span>
+                      <input
+                        type="text"
+                        required
+                        minLength={6}
+                        maxLength={96}
+                        aria-label={`Red Herring Troll ${idx + 1} headline`}
+                        placeholder={`Plausible decoy myth #${idx + 1}`}
+                        className="kf-input"
+                        value={card.title}
+                        aria-invalid={errText ? 'true' : 'false'}
+                        aria-describedby={errText ? errId : undefined}
+                        onChange={(e) => updateTroll(idx, { title: e.target.value })}
+                      />
+                    </div>
+                    {errText && (
+                      <span id={errId} className="kf-field-error">
+                        Error: {errText}
+                      </span>
+                    )}
                   </div>
                 );
               })}
